@@ -3,20 +3,32 @@ import pandas as pd
 import streamlit as st
 import yfinance as yf
 
-st.set_page_config(page_title="台股 6 燈號多檔掃描與回測", layout="wide")
-st.title("台股 6 燈號多檔掃描與短線動態出場回測")
-st.caption("僅供量化指標與歷史回測教學參考，不構成任何投資買賣建議。")
+st.set_page_config(page_title="台股 6 燈號策略篩選與回測", layout="wide")
+st.title("台股 6 燈號策略篩選與短線回測")
+st.caption("聲明：本工具僅依使用者設定之技術指標進行歷史統計與條件篩選，不構成任何投資買賣建議，投資前請獨立評估風險。")
 
-DEFAULT_SYMBOLS = [
-    "2330.TW",
-    "2454.TW",
-    "2317.TW",
-    "2308.TW",
-    "2412.TW",
-    "1216.TW",
-    "2881.TW",
-    "0050.TW",
-]
+TW50_CORE = {
+    "2330.TW": "台積電",
+    "2317.TW": "鴻海",
+    "2454.TW": "聯發科",
+    "2308.TW": "台達電",
+    "2382.TW": "廣達",
+    "2881.TW": "富邦金",
+    "2882.TW": "國泰金",
+    "2891.TW": "中信金",
+    "2886.TW": "兆豐金",
+    "2884.TW": "玉山金",
+    "2412.TW": "中華電",
+    "1216.TW": "統一",
+    "2303.TW": "聯電",
+    "3711.TW": "日月光投控",
+    "2357.TW": "華碩",
+    "3231.TW": "緯創",
+    "2603.TW": "長榮",
+    "2002.TW": "中鋼",
+    "1301.TW": "台塑",
+    "0050.TW": "元大台灣50",
+}
 
 LIGHT_STYLES = {
     "green": ("#16a34a", "0 0 8px rgba(22,163,74,0.85)"),
@@ -25,7 +37,7 @@ LIGHT_STYLES = {
 }
 
 
-def lamp_html(color: str, size: int = 18) -> str:
+def lamp_html(color: str, size: int = 16) -> str:
     bg, shadow = LIGHT_STYLES[color]
     return (
         f"<span style='display:inline-block;width:{size}px;height:{size}px;"
@@ -108,6 +120,7 @@ def compute_indicators(raw: pd.DataFrame) -> pd.DataFrame:
     df["l4_structure"] = l4_structure
     df["l5_adx"] = l5_adx
     df["l6_bias"] = l6_bias
+    df["vote_sum"] = vote_sum
     df["lights_on"] = vote_sum + l5_adx.astype(int) + l6_bias.astype(int)
     df["entry_signal"] = (vote_sum >= 3) & l5_adx & l6_bias
     return df
@@ -205,29 +218,40 @@ def row_lamps_html(row: pd.Series) -> str:
         ("l5_adx", "red"),
         ("l6_bias", "red"),
     ]
-    parts = []
-    for col, off_color in specs:
-        color = "green" if bool(row[col]) else off_color
-        parts.append(lamp_html(color, size=14))
-    return "".join(parts)
+    return "".join(lamp_html("green" if bool(row[c]) else off, size=14) for c, off in specs)
+
+
+def evaluate_status(row: pd.Series) -> tuple[int, str, str]:
+    # 0: 達標（可列入觀察買進清單）, 1: 觀察（差 1 條件）, 2: 未達標
+    if bool(row["entry_signal"]):
+        return (0, "🟢 條件達標", "background:rgba(22,163,74,0.18);")
+    if int(row["vote_sum"]) >= 2 and bool(row["l5_adx"]) and bool(row["l6_bias"]):
+        return (1, "🟡 接近達標（差1燈）", "")
+    return (2, "⚪ 未達標", "opacity:0.75;")
 
 
 with st.sidebar:
-    selected = st.multiselect("選擇掃描清單", DEFAULT_SYMBOLS, default=DEFAULT_SYMBOLS[:5])
-    extra_raw = st.text_input("補充代號（逗號分隔）", value="2882.TW, 2303.TW")
+    default_list = list(TW50_CORE.keys())
+    selected = st.multiselect(
+        "選擇掃描清單（預設 20 檔權值股）",
+        default_list,
+        default=default_list,
+        format_func=lambda s: f"{TW50_CORE[s]} ({s})",
+    )
+    extra_raw = st.text_input("額外代號（逗號分隔）", value="")
+    only_qualified = st.checkbox("只顯示「🟢 條件達標 / 🟡 接近達標」", value=False)
     asset_type = st.selectbox("來回交易成本設定", ["個股（0.38%）", "ETF（0.18%）"])
     period = st.selectbox("回測區間", ["2y", "3y", "5y"], index=1)
-    run_btn = st.button("執行多檔掃描", type="primary")
 
 extra = [s.strip().upper() for s in extra_raw.split(",") if s.strip()]
 symbols = list(dict.fromkeys(selected + extra))
 round_trip_cost = 0.0038 if "個股" in asset_type else 0.0018
 
 if not symbols:
-    st.warning("請至少選擇或輸入一檔股票代號。")
+    st.warning("請在左側選單至少勾選一檔股票。")
     st.stop()
 
-rows_html = []
+records = []
 loaded_dfs = {}
 
 for sym in symbols:
@@ -238,35 +262,67 @@ for sym in symbols:
     latest = df.iloc[-1]
     close_val = float(latest["Close"])
     stop_val = close_val * 0.93
-
-    ret_61_90_str = "-"
-    if len(df) >= 91:
-        p60 = float(df["Close"].iloc[-31])
-        p90 = float(df["Close"].iloc[-1])
-        ret_61_90_str = f"{(p90 / p60 - 1.0) * 100:+.1f}%"
-
+    rank, badge, row_bg = evaluate_status(latest)
     bt15 = backtest_short_term(df, max_hold_days=15, round_trip_cost=round_trip_cost)
+    name = TW50_CORE.get(sym, sym.replace(".TW", ""))
+
+    records.append(
+        {
+            "rank": rank,
+            "lights": int(latest["lights_on"]),
+            "win_rate": bt15["勝率(%)"],
+            "sym": sym,
+            "name": name,
+            "badge": badge,
+            "row_bg": row_bg,
+            "close": close_val,
+            "stop": stop_val,
+            "lamps": row_lamps_html(latest),
+            "cum_ret": bt15["累積報酬(%)"],
+            "trades": bt15["交易次數"],
+        }
+    )
+
+# 依「達標狀態 → 亮燈數 → 歷史勝率」自動排序
+records.sort(key=lambda r: (r["rank"], -r["lights"], -r["win_rate"]))
+
+qualified = [r for r in records if r["rank"] == 0]
+near_qualified = [r for r in records if r["rank"] == 1]
+
+if qualified:
+    names_str = "、".join(f"**{r['name']} ({r['sym']})**" for r in qualified)
+    st.success(f"今日策略條件完全達標（前4燈≥3 且 ADX趨勢+乖離風控通過）共 **{len(qualified)}** 檔：{names_str}")
+elif near_qualified:
+    names_str = "、".join(f"**{r['name']} ({r['sym']})**" for r in near_qualified[:5])
+    st.info(f"今日無完全達標個股；最接近達標（差 1 燈）共 **{len(near_qualified)}** 檔：{names_str}")
+else:
+    st.warning("今日掃描清單中無符合進場條件之個股（大盤或個股多數處於盤整／乖離過熱）。")
+
+display_records = [r for r in records if r["rank"] <= 1] if only_qualified else records
+
+rows_html = []
+for r in display_records:
     rows_html.append(
-        "<tr>"
-        f"<td><b>{sym}</b></td>"
-        f"<td>{close_val:.2f} / <b>{stop_val:.2f}</b></td>"
-        f"<td>{row_lamps_html(latest)} <b>{int(latest['lights_on'])}/6</b></td>"
-        f"<td>{ret_61_90_str}</td>"
-        f"<td>{bt15['勝率(%)']:.1f}%</td>"
-        f"<td>{bt15['累積報酬(%)']:+.1f}%</td>"
+        f"<tr style='border-bottom:1px solid #2d2d2d;{r['row_bg']}'>"
+        f"<td style='padding:8px;'><b>{r['name']}</b><br><span style='font-size:12px;color:#9ca3af;'>{r['sym']}</span></td>"
+        f"<td style='padding:8px;'><b>{r['badge']}</b></td>"
+        f"<td style='padding:8px;'>{r['lamps']} <b>{r['lights']}/6</b></td>"
+        f"<td style='padding:8px;'>{r['close']:.2f} / <b>{r['stop']:.2f}</b></td>"
+        f"<td style='padding:8px;'><b>{r['win_rate']:.1f}%</b> ({r['trades']}次)</td>"
+        f"<td style='padding:8px;'>{r['cum_ret']:+.1f}%</td>"
         "</tr>"
     )
 
-st.subheader(f"多檔彩色燈號總覽（共 {len(loaded_dfs)} 檔）")
+st.subheader(f"策略篩選總表（已依達標狀態與勝率排序，共 {len(display_records)} 檔）")
 if rows_html:
     table_html = (
         "<div style='overflow-x:auto;'>"
         "<table style='width:100%;border-collapse:collapse;font-size:14px;'>"
-        "<thead><tr style='border-bottom:1px solid #444;text-align:left;'>"
-        "<th style='padding:8px;'>代號</th>"
+        "<thead><tr style='border-bottom:2px solid #555;text-align:left;'>"
+        "<th style='padding:8px;'>名稱 / 代號</th>"
+        "<th style='padding:8px;'>策略判定</th>"
+        "<th style='padding:8px;'>6 燈號明細</th>"
         "<th style='padding:8px;'>收盤 / -7%停損</th>"
-        "<th style='padding:8px;'>6 燈號</th>"
-        "<th style='padding:8px;'>近30日區間</th>"
         "<th style='padding:8px;'>15日勝率</th>"
         "<th style='padding:8px;'>15日累積</th>"
         "</tr></thead><tbody>"
@@ -274,14 +330,18 @@ if rows_html:
         + "</tbody></table></div>"
     )
     st.markdown(table_html, unsafe_allow_html=True)
-else:
-    st.error("查無有效股票資料，請確認代號格式（例如 2330.TW）。")
 
 if loaded_dfs:
-    detail_sym = st.selectbox("查看單檔彩色燈號與回測明細", list(loaded_dfs.keys()))
+    st.markdown("---")
+    sorted_syms = [r["sym"] for r in records]
+    detail_sym = st.selectbox(
+        "檢視單檔 6 燈號與多天期回測明細",
+        sorted_syms,
+        format_func=lambda s: f"{TW50_CORE.get(s, '')} ({s})",
+    )
     df_d = loaded_dfs[detail_sym]
     latest_d = df_d.iloc[-1]
-    st.subheader(f"{detail_sym} 燈號明細（{df_d.index[-1].strftime('%Y-%m-%d')}）")
+    st.subheader(f"{TW50_CORE.get(detail_sym, '')} ({detail_sym}) 燈號明細（{df_d.index[-1].strftime('%Y-%m-%d')}）")
 
     labels = [
         ("1. 趨勢", "l1_trend", "gray"),
