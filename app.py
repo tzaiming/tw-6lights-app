@@ -49,8 +49,19 @@ def lamp_html(color: str, size: int = 16) -> str:
 def compute_indicators(raw: pd.DataFrame) -> pd.DataFrame:
     df = raw.copy()
     if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    df = df[["Open", "High", "Low", "Close", "Volume"]].dropna().copy()
+        lvl0 = df.columns.get_level_values(0)
+        if "Close" in lvl0:
+            df.columns = lvl0
+        else:
+            df.columns = df.columns.get_level_values(-1)
+
+    needed = ["Open", "High", "Low", "Close", "Volume"]
+    if not all(col in df.columns for col in needed):
+        return pd.DataFrame()
+
+    df = df[needed].apply(pd.to_numeric, errors="coerce").dropna().copy()
+    if len(df) < 35:
+        return pd.DataFrame()
 
     close = df["Close"]
     high = df["High"]
@@ -61,10 +72,8 @@ def compute_indicators(raw: pd.DataFrame) -> pd.DataFrame:
     df["ma20"] = close.rolling(20).mean()
     vol_ma20 = vol.rolling(20).mean()
 
-    # 1. 趨勢燈：收盤站上 20MA 且 20MA 上彎
     l1_trend = (close > df["ma20"]) & (df["ma20"] > df["ma20"].shift(1))
 
-    # 2. 動能燈：MACD 柱狀體 > 0 或 RSI(14) >= 50
     ema12 = close.ewm(span=12, adjust=False).mean()
     ema26 = close.ewm(span=26, adjust=False).mean()
     dif = ema12 - ema26
@@ -78,16 +87,13 @@ def compute_indicators(raw: pd.DataFrame) -> pd.DataFrame:
     rsi14 = 100 - (100 / (1 + rs))
     l2_momentum = (hist > 0) | (rsi14 >= 50)
 
-    # 3. 量能燈：成交量 > 20 日均量 1.5 倍
     l3_volume = vol > (vol_ma20 * 1.5)
 
-    # 4. 型態／結構燈（無未來函數）
     recent_low = low.shift(1).rolling(10).min()
     prev_low = low.shift(11).rolling(10).min()
     recent_high = high.shift(1).rolling(10).max()
     l4_structure = (recent_low > prev_low) & (close > recent_high)
 
-    # 5. 環境燈：ADX(14) >= 20
     up_move = high.diff()
     down_move = -low.diff()
     plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
@@ -103,26 +109,25 @@ def compute_indicators(raw: pd.DataFrame) -> pd.DataFrame:
     adx14 = dx.rolling(14).mean()
     l5_adx = adx14 >= 20
 
-    # 6. 風控燈：20MA 正乖離 < 10%
-    bias20 = (close - df["ma20"]) / df["ma20"]
+    bias20 = (close - df["ma20"]) / df["ma20"].replace(0, np.nan)
     l6_bias = bias20 < 0.10
 
     vote_sum = (
-        l1_trend.astype(int)
-        + l2_momentum.astype(int)
-        + l3_volume.astype(int)
-        + l4_structure.astype(int)
+        l1_trend.fillna(False).astype(int)
+        + l2_momentum.fillna(False).astype(int)
+        + l3_volume.fillna(False).astype(int)
+        + l4_structure.fillna(False).astype(int)
     )
 
-    df["l1_trend"] = l1_trend
-    df["l2_momentum"] = l2_momentum
-    df["l3_volume"] = l3_volume
-    df["l4_structure"] = l4_structure
-    df["l5_adx"] = l5_adx
-    df["l6_bias"] = l6_bias
+    df["l1_trend"] = l1_trend.fillna(False)
+    df["l2_momentum"] = l2_momentum.fillna(False)
+    df["l3_volume"] = l3_volume.fillna(False)
+    df["l4_structure"] = l4_structure.fillna(False)
+    df["l5_adx"] = l5_adx.fillna(False)
+    df["l6_bias"] = l6_bias.fillna(False)
     df["vote_sum"] = vote_sum
-    df["lights_on"] = vote_sum + l5_adx.astype(int) + l6_bias.astype(int)
-    df["entry_signal"] = (vote_sum >= 3) & l5_adx & l6_bias
+    df["lights_on"] = vote_sum + df["l5_adx"].astype(int) + df["l6_bias"].astype(int)
+    df["entry_signal"] = (vote_sum >= 3) & df["l5_adx"] & df["l6_bias"]
     return df
 
 
@@ -139,6 +144,10 @@ def backtest_short_term(df: pd.DataFrame, max_hold_days: int = 15, round_trip_co
 
         entry_idx = i + 1
         entry_price = float(df["Open"].iloc[entry_idx])
+        if entry_price <= 0:
+            i += 1
+            continue
+
         peak_ret = 0.0
         trailing_active = False
         exit_idx = min(entry_idx + max_hold_days, n - 1)
@@ -201,10 +210,13 @@ def backtest_short_term(df: pd.DataFrame, max_hold_days: int = 15, round_trip_co
     }
 
 
-@st.cache_data(ttl=1800)
+@st.cache_data(ttl=1800, show_spinner=False)
 def fetch_and_compute(symbol: str, period: str) -> pd.DataFrame:
-    raw = yf.download(symbol, period=period, auto_adjust=True, progress=False)
-    if raw.empty:
+    try:
+        raw = yf.download(symbol, period=period, auto_adjust=True, progress=False, threads=False)
+    except Exception:
+        return pd.DataFrame()
+    if raw is None or raw.empty:
         return pd.DataFrame()
     return compute_indicators(raw)
 
@@ -218,14 +230,13 @@ def row_lamps_html(row: pd.Series) -> str:
         ("l5_adx", "red"),
         ("l6_bias", "red"),
     ]
-    return "".join(lamp_html("green" if bool(row[c]) else off, size=14) for c, off in specs)
+    return "".join(lamp_html("green" if bool(row.get(c, False)) else off, size=14) for c, off in specs)
 
 
 def evaluate_status(row: pd.Series) -> tuple[int, str, str]:
-    # 0: 達標（可列入觀察買進清單）, 1: 觀察（差 1 條件）, 2: 未達標
-    if bool(row["entry_signal"]):
+    if bool(row.get("entry_signal", False)):
         return (0, "🟢 條件達標", "background:rgba(22,163,74,0.18);")
-    if int(row["vote_sum"]) >= 2 and bool(row["l5_adx"]) and bool(row["l6_bias"]):
+    if int(row.get("vote_sum", 0)) >= 2 and bool(row.get("l5_adx", False)) and bool(row.get("l6_bias", False)):
         return (1, "🟡 接近達標（差1燈）", "")
     return (2, "⚪ 未達標", "opacity:0.75;")
 
@@ -235,8 +246,8 @@ with st.sidebar:
     selected = st.multiselect(
         "選擇掃描清單（預設 20 檔權值股）",
         default_list,
-        default=default_list,
-        format_func=lambda s: f"{TW50_CORE[s]} ({s})",
+        default=default_list[:10],
+        format_func=lambda s: f"{TW50_CORE.get(s, s)} ({s})",
     )
     extra_raw = st.text_input("額外代號（逗號分隔）", value="")
     only_qualified = st.checkbox("只顯示「🟢 條件達標 / 🟡 接近達標」", value=False)
@@ -256,7 +267,7 @@ loaded_dfs = {}
 
 for sym in symbols:
     df = fetch_and_compute(sym, period)
-    if df.empty or len(df) < 95:
+    if df.empty or len(df) < 35:
         continue
     loaded_dfs[sym] = df
     latest = df.iloc[-1]
@@ -269,8 +280,8 @@ for sym in symbols:
     records.append(
         {
             "rank": rank,
-            "lights": int(latest["lights_on"]),
-            "win_rate": bt15["勝率(%)"],
+            "lights": int(latest.get("lights_on", 0)),
+            "win_rate": float(bt15["勝率(%)"]),
             "sym": sym,
             "name": name,
             "badge": badge,
@@ -278,12 +289,11 @@ for sym in symbols:
             "close": close_val,
             "stop": stop_val,
             "lamps": row_lamps_html(latest),
-            "cum_ret": bt15["累積報酬(%)"],
-            "trades": bt15["交易次數"],
+            "cum_ret": float(bt15["累積報酬(%)"]),
+            "trades": int(bt15["交易次數"]),
         }
     )
 
-# 依「達標狀態 → 亮燈數 → 歷史勝率」自動排序
 records.sort(key=lambda r: (r["rank"], -r["lights"], -r["win_rate"]))
 
 qualified = [r for r in records if r["rank"] == 0]
@@ -291,12 +301,12 @@ near_qualified = [r for r in records if r["rank"] == 1]
 
 if qualified:
     names_str = "、".join(f"**{r['name']} ({r['sym']})**" for r in qualified)
-    st.success(f"今日策略條件完全達標（前4燈≥3 且 ADX趨勢+乖離風控通過）共 **{len(qualified)}** 檔：{names_str}")
+    st.success(f"今日策略條件完全達標共 **{len(qualified)}** 檔：{names_str}")
 elif near_qualified:
     names_str = "、".join(f"**{r['name']} ({r['sym']})**" for r in near_qualified[:5])
     st.info(f"今日無完全達標個股；最接近達標（差 1 燈）共 **{len(near_qualified)}** 檔：{names_str}")
 else:
-    st.warning("今日掃描清單中無符合進場條件之個股（大盤或個股多數處於盤整／乖離過熱）。")
+    st.warning("今日掃描清單中無符合進場條件之個股。")
 
 display_records = [r for r in records if r["rank"] <= 1] if only_qualified else records
 
@@ -330,6 +340,8 @@ if rows_html:
         + "</tbody></table></div>"
     )
     st.markdown(table_html, unsafe_allow_html=True)
+else:
+    st.error("目前抓不到有效股票資料，請稍後再試或改選其他代號。")
 
 if loaded_dfs:
     st.markdown("---")
@@ -353,7 +365,7 @@ if loaded_dfs:
     ]
     cols = st.columns(6)
     for col, (title, key, off_color) in zip(cols, labels):
-        on = bool(latest_d[key])
+        on = bool(latest_d.get(key, False))
         c = "green" if on else off_color
         txt = "綠燈" if on else ("紅燈" if off_color == "red" else "灰燈")
         col.markdown(
