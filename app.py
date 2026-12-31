@@ -3,9 +3,35 @@ import pandas as pd
 import streamlit as st
 import yfinance as yf
 
-st.set_page_config(page_title="台股 6 燈號與短線回測", layout="wide")
-st.title("台股 6 燈號與短線動態出場回測")
+st.set_page_config(page_title="台股 6 燈號多檔掃描與回測", layout="wide")
+st.title("台股 6 燈號多檔掃描與短線動態出場回測")
 st.caption("僅供量化指標與歷史回測教學參考，不構成任何投資買賣建議。")
+
+DEFAULT_SYMBOLS = [
+    "2330.TW",
+    "2454.TW",
+    "2317.TW",
+    "2308.TW",
+    "2412.TW",
+    "1216.TW",
+    "2881.TW",
+    "0050.TW",
+]
+
+LIGHT_STYLES = {
+    "green": ("#16a34a", "0 0 8px rgba(22,163,74,0.85)"),
+    "red": ("#dc2626", "0 0 8px rgba(220,38,38,0.85)"),
+    "gray": ("#6b7280", "none"),
+}
+
+
+def lamp_html(color: str, size: int = 18) -> str:
+    bg, shadow = LIGHT_STYLES[color]
+    return (
+        f"<span style='display:inline-block;width:{size}px;height:{size}px;"
+        f"border-radius:50%;background:{bg};box-shadow:{shadow};"
+        f"vertical-align:middle;margin-right:4px;'></span>"
+    )
 
 
 def compute_indicators(raw: pd.DataFrame) -> pd.DataFrame:
@@ -43,7 +69,7 @@ def compute_indicators(raw: pd.DataFrame) -> pd.DataFrame:
     # 3. 量能燈：成交量 > 20 日均量 1.5 倍
     l3_volume = vol > (vol_ma20 * 1.5)
 
-    # 4. 型態／結構燈（無未來函數）：近 10 日回檔低點高於前 10 日低點（底底高）且收盤創 10 日高
+    # 4. 型態／結構燈（無未來函數）
     recent_low = low.shift(1).rolling(10).min()
     prev_low = low.shift(11).rolling(10).min()
     recent_high = high.shift(1).rolling(10).max()
@@ -55,11 +81,7 @@ def compute_indicators(raw: pd.DataFrame) -> pd.DataFrame:
     plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
     minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
     tr = pd.concat(
-        [
-            high - low,
-            (high - close.shift(1)).abs(),
-            (low - close.shift(1)).abs(),
-        ],
+        [high - low, (high - close.shift(1)).abs(), (low - close.shift(1)).abs()],
         axis=1,
     ).max(axis=1)
     atr14 = tr.rolling(14).mean()
@@ -91,11 +113,7 @@ def compute_indicators(raw: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def backtest_short_term(
-    df: pd.DataFrame,
-    max_hold_days: int = 15,
-    round_trip_cost: float = 0.0038,
-) -> dict:
+def backtest_short_term(df: pd.DataFrame, max_hold_days: int = 15, round_trip_cost: float = 0.0038) -> dict:
     trades = []
     i = 0
     n = len(df)
@@ -130,27 +148,20 @@ def backtest_short_term(
             if peak_ret >= 0.06:
                 trailing_active = True
 
-            # 1. 硬停損 -4%
             if ret_close <= -0.04:
                 exit_idx = cur + 1
                 exit_reason = "hard_stop_-4%"
                 break
-
-            # 2. 第 5 個交易日動能檢查
             if d == 5 and ret_close <= 0.0:
                 exit_idx = cur + 1
                 exit_reason = "day5_check"
                 break
-
-            # 3. 移動停利：最高達 +6% 後保底 +2%，並自高點回檔 3% 出場
             if trailing_active:
                 stop_level = max(0.02, peak_ret - 0.03)
                 if ret_close <= stop_level:
                     exit_idx = cur + 1
                     exit_reason = "trailing_stop"
                     break
-
-            # 4. 燈號少於 4 且收盤跌破 5MA
             if int(df["lights_on"].iloc[cur]) < 4 and close_price < float(df["ma5"].iloc[cur]):
                 exit_idx = cur + 1
                 exit_reason = "signal_fade"
@@ -158,70 +169,144 @@ def backtest_short_term(
 
         exit_price = float(df["Open"].iloc[exit_idx])
         net_ret = (exit_price * (1.0 - half_cost)) / (entry_price * (1.0 + half_cost)) - 1.0
-        trades.append(
-            {
-                "entry_date": df.index[entry_idx].strftime("%Y-%m-%d"),
-                "exit_date": df.index[exit_idx].strftime("%Y-%m-%d"),
-                "hold_days": exit_idx - entry_idx,
-                "net_ret_pct": round(net_ret * 100, 2),
-                "reason": exit_reason,
-            }
-        )
+        trades.append(round(net_ret * 100, 2))
         i = exit_idx
 
     if not trades:
-        return {
-            "上限天數": max_hold_days,
-            "交易次數": 0,
-            "勝率(%)": 0.0,
-            "平均報酬(%)": 0.0,
-            "累積報酬(%)": 0.0,
-            "最大回撤(%)": 0.0,
-        }
+        return {"上限天數": max_hold_days, "交易次數": 0, "勝率(%)": 0.0, "平均報酬(%)": 0.0, "累積報酬(%)": 0.0, "最大回撤(%)": 0.0}
 
-    tdf = pd.DataFrame(trades)
-    rets = tdf["net_ret_pct"] / 100.0
-    equity = (1.0 + rets).cumprod()
-    dd = equity / equity.cummax() - 1.0
+    rets = np.array(trades) / 100.0
+    equity = np.cumprod(1.0 + rets)
+    dd = equity / np.maximum.accumulate(equity) - 1.0
     return {
         "上限天數": max_hold_days,
-        "交易次數": len(tdf),
+        "交易次數": len(trades),
         "勝率(%)": round(float((rets > 0).mean() * 100), 2),
         "平均報酬(%)": round(float(rets.mean() * 100), 2),
-        "累積報酬(%)": round(float((equity.iloc[-1] - 1.0) * 100), 2),
+        "累積報酬(%)": round(float((equity[-1] - 1.0) * 100), 2),
         "最大回撤(%)": round(float(dd.min() * 100), 2),
     }
 
 
+@st.cache_data(ttl=1800)
+def fetch_and_compute(symbol: str, period: str) -> pd.DataFrame:
+    raw = yf.download(symbol, period=period, auto_adjust=True, progress=False)
+    if raw.empty:
+        return pd.DataFrame()
+    return compute_indicators(raw)
+
+
+def row_lamps_html(row: pd.Series) -> str:
+    specs = [
+        ("l1_trend", "gray"),
+        ("l2_momentum", "gray"),
+        ("l3_volume", "gray"),
+        ("l4_structure", "gray"),
+        ("l5_adx", "red"),
+        ("l6_bias", "red"),
+    ]
+    parts = []
+    for col, off_color in specs:
+        color = "green" if bool(row[col]) else off_color
+        parts.append(lamp_html(color, size=14))
+    return "".join(parts)
+
+
 with st.sidebar:
-    symbol = st.text_input("台股代號（上市加 .TW、上櫃加 .TWO）", value="2330.TW")
+    selected = st.multiselect("選擇掃描清單", DEFAULT_SYMBOLS, default=DEFAULT_SYMBOLS[:5])
+    extra_raw = st.text_input("補充代號（逗號分隔）", value="2882.TW, 2303.TW")
     asset_type = st.selectbox("來回交易成本設定", ["個股（0.38%）", "ETF（0.18%）"])
     period = st.selectbox("回測區間", ["2y", "3y", "5y"], index=1)
-    run_btn = st.button("執行計算", type="primary")
+    run_btn = st.button("執行多檔掃描", type="primary")
 
+extra = [s.strip().upper() for s in extra_raw.split(",") if s.strip()]
+symbols = list(dict.fromkeys(selected + extra))
 round_trip_cost = 0.0038 if "個股" in asset_type else 0.0018
 
-if run_btn or symbol:
-    raw = yf.download(symbol.strip(), period=period, auto_adjust=True, progress=False)
-    if raw.empty:
-        st.error("抓不到資料，請確認代號格式（例如 2330.TW 或 0050.TW）。")
-    else:
-        df = compute_indicators(raw)
-        latest = df.iloc[-1]
-        st.subheader(f"{symbol.strip()} 最新交易日燈號狀態（{df.index[-1].strftime('%Y-%m-%d')}）")
-        c1, c2, c3, c4, c5, c6 = st.columns(6)
-        c1.metric("1. 趨勢", "綠燈" if latest["l1_trend"] else "灰燈")
-        c2.metric("2. 動能", "綠燈" if latest["l2_momentum"] else "灰燈")
-        c3.metric("3. 量能", "綠燈" if latest["l3_volume"] else "灰燈")
-        c4.metric("4. 結構", "綠燈" if latest["l4_structure"] else "灰燈")
-        c5.metric("5. ADX趨勢", "綠燈" if latest["l5_adx"] else "紅燈")
-        c6.metric("6. 乖離風控", "綠燈" if latest["l6_bias"] else "紅燈")
+if not symbols:
+    st.warning("請至少選擇或輸入一檔股票代號。")
+    st.stop()
 
-        st.subheader("10 / 15 / 20 個交易日上限對照（已扣來回成本）")
-        summary = pd.DataFrame(
-            [
-                backtest_short_term(df, max_hold_days=d, round_trip_cost=round_trip_cost)
-                for d in (10, 15, 20)
-            ]
+rows_html = []
+loaded_dfs = {}
+
+for sym in symbols:
+    df = fetch_and_compute(sym, period)
+    if df.empty or len(df) < 95:
+        continue
+    loaded_dfs[sym] = df
+    latest = df.iloc[-1]
+    close_val = float(latest["Close"])
+    stop_val = close_val * 0.93
+
+    ret_61_90_str = "-"
+    if len(df) >= 91:
+        p60 = float(df["Close"].iloc[-31])
+        p90 = float(df["Close"].iloc[-1])
+        ret_61_90_str = f"{(p90 / p60 - 1.0) * 100:+.1f}%"
+
+    bt15 = backtest_short_term(df, max_hold_days=15, round_trip_cost=round_trip_cost)
+    rows_html.append(
+        "<tr>"
+        f"<td><b>{sym}</b></td>"
+        f"<td>{close_val:.2f} / <b>{stop_val:.2f}</b></td>"
+        f"<td>{row_lamps_html(latest)} <b>{int(latest['lights_on'])}/6</b></td>"
+        f"<td>{ret_61_90_str}</td>"
+        f"<td>{bt15['勝率(%)']:.1f}%</td>"
+        f"<td>{bt15['累積報酬(%)']:+.1f}%</td>"
+        "</tr>"
+    )
+
+st.subheader(f"多檔彩色燈號總覽（共 {len(loaded_dfs)} 檔）")
+if rows_html:
+    table_html = (
+        "<div style='overflow-x:auto;'>"
+        "<table style='width:100%;border-collapse:collapse;font-size:14px;'>"
+        "<thead><tr style='border-bottom:1px solid #444;text-align:left;'>"
+        "<th style='padding:8px;'>代號</th>"
+        "<th style='padding:8px;'>收盤 / -7%停損</th>"
+        "<th style='padding:8px;'>6 燈號</th>"
+        "<th style='padding:8px;'>近30日區間</th>"
+        "<th style='padding:8px;'>15日勝率</th>"
+        "<th style='padding:8px;'>15日累積</th>"
+        "</tr></thead><tbody>"
+        + "".join(rows_html)
+        + "</tbody></table></div>"
+    )
+    st.markdown(table_html, unsafe_allow_html=True)
+else:
+    st.error("查無有效股票資料，請確認代號格式（例如 2330.TW）。")
+
+if loaded_dfs:
+    detail_sym = st.selectbox("查看單檔彩色燈號與回測明細", list(loaded_dfs.keys()))
+    df_d = loaded_dfs[detail_sym]
+    latest_d = df_d.iloc[-1]
+    st.subheader(f"{detail_sym} 燈號明細（{df_d.index[-1].strftime('%Y-%m-%d')}）")
+
+    labels = [
+        ("1. 趨勢", "l1_trend", "gray"),
+        ("2. 動能", "l2_momentum", "gray"),
+        ("3. 量能", "l3_volume", "gray"),
+        ("4. 結構", "l4_structure", "gray"),
+        ("5. ADX趨勢", "l5_adx", "red"),
+        ("6. 乖離風控", "l6_bias", "red"),
+    ]
+    cols = st.columns(6)
+    for col, (title, key, off_color) in zip(cols, labels):
+        on = bool(latest_d[key])
+        c = "green" if on else off_color
+        txt = "綠燈" if on else ("紅燈" if off_color == "red" else "灰燈")
+        col.markdown(
+            f"<div style='padding:10px;border:1px solid #333;border-radius:10px;text-align:center;'>"
+            f"<div style='font-size:13px;margin-bottom:6px;'>{title}</div>"
+            f"{lamp_html(c, size=26)}"
+            f"<div style='font-size:12px;margin-top:4px;'>{txt}</div>"
+            f"</div>",
+            unsafe_allow_html=True,
         )
-        st.dataframe(summary, use_container_width=True, hide_index=True)
+
+    st.subheader("10 / 15 / 20 個交易日上限對照（已扣來回成本）")
+    summary = pd.DataFrame(
+        [backtest_short_term(df_d, max_hold_days=d, round_trip_cost=round_trip_cost) for d in (10, 15, 20)]
+    )
+    st.dataframe(summary, use_container_width=True, hide_index=True)
